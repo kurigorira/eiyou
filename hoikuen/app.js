@@ -1,6 +1,6 @@
 'use strict';
 
-var APP_VERSION = '2026-11-27a';
+var APP_VERSION = '2026-12-04a';
 
 var API_URL = '../api.php';
 var WEEKDAYS = ['日','月','火','水','木','金','土'];
@@ -259,6 +259,15 @@ function getMealPrice(category, mealKey) {
   v = parseInt(v, 10);
   return isNaN(v) ? 0 : v;
 }
+// 保育料（1日あたり）。一時預かり・学童は1日いくらで、在園児は月額保育料に
+// 含まれるため通常0円。食事料金と同じ「食事料金マスタ」に並べて設定する。
+var CARE_KEY = 'care';
+function getCarePrice(category) {
+  var row = prices[category || 'zaien'];
+  var v = row ? row[CARE_KEY] : 0;
+  v = parseInt(v, 10);
+  return isNaN(v) ? 0 : v;
+}
 function yen(n) { return Number(n || 0).toLocaleString('ja-JP') + '円'; }
 
 function getShift(staffId, y, m, d) {
@@ -328,16 +337,21 @@ function childMonthCost(child, y, m) {
   var cat = childCategory(child);
   var counts = {b:0,s1:0,l:0,s2:0,d:0};
   var amount = 0;
+  var useDays = 0;   // 利用日数。1食でも注文がある日を1日と数える（出欠確認表と同じ基準）
   for (var d=1; d<=days; d++) {
     var o = getCountedOrder(child.id, y, m, d);
+    var any = false;
     for (var k=0; k<MEAL_KEYS.length; k++) {
       var mk = MEAL_KEYS[k];
-      if (o[mk]) { counts[mk]++; amount += getMealPrice(cat, mk); }
+      if (o[mk]) { counts[mk]++; amount += getMealPrice(cat, mk); any = true; }
     }
+    if (any) useDays++;
   }
   var total = 0;
   for (var k=0; k<MEAL_KEYS.length; k++) total += counts[MEAL_KEYS[k]];
-  return {counts: counts, total: total, amount: amount, category: cat};
+  var care = useDays * getCarePrice(cat);
+  return {counts: counts, total: total, amount: amount,
+          useDays: useDays, care: care, sum: amount + care, category: cat};
 }
 
 // 職員別（保護者別）の月間食事代
@@ -349,10 +363,16 @@ function staffMonthCostRows(y, m) {
     var c = kidsSorted[i];
     var r = childMonthCost(c, y, m);
     if (r.total === 0) continue;
-    if (!byStaff[c.staffId]) byStaff[c.staffId] = {staffId: c.staffId, kids: [], amount: 0, total: 0};
+    if (!byStaff[c.staffId]) {
+      byStaff[c.staffId] = {staffId: c.staffId, kids: [], amount: 0, total: 0,
+                            useDays: 0, care: 0, sum: 0};
+    }
     byStaff[c.staffId].kids.push({child: c, r: r});
-    byStaff[c.staffId].amount += r.amount;
-    byStaff[c.staffId].total  += r.total;
+    byStaff[c.staffId].amount  += r.amount;
+    byStaff[c.staffId].total   += r.total;
+    byStaff[c.staffId].useDays += r.useDays;
+    byStaff[c.staffId].care    += r.care;
+    byStaff[c.staffId].sum     += r.sum;
   }
   var ids = Object.keys(byStaff).sort();
   var out = [];
@@ -2143,14 +2163,18 @@ function renderPriceTable() {
       html += '<td><input type="number" min="0" step="10" style="width:90px" class="price-input" ' +
               'data-cat="'+cat.key+'" data-meal="'+MEAL_KEYS[k]+'" value="'+getMealPrice(cat.key, MEAL_KEYS[k])+'"></td>';
     }
+    html += '<td style="background:#f1f8e9"><input type="number" min="0" step="100" style="width:90px" class="price-input" ' +
+            'data-cat="'+cat.key+'" data-meal="'+CARE_KEY+'" value="'+getCarePrice(cat.key)+'"></td>';
     html += '</tr>';
   }
   tb.innerHTML = html;
 }
 
 function fillDefaultPrices() {
-  // 在園児は保育料金に含まれるため0円、一時預かり・学童は 朝150/昼200/夕200
+  // 在園児は月額保育料に含まれるため0円。
+  // 一時預かり・学童は 朝150/昼200/夕200 ＋ 保育料1日1000円
   var std = {b:150, s1:0, l:200, s2:0, d:200};
+  std[CARE_KEY] = 1000;
   var inputs = document.querySelectorAll('#price-table input.price-input');
   for (var i=0; i<inputs.length; i++) {
     var cat = inputs[i].getAttribute('data-cat');
@@ -2926,34 +2950,46 @@ function exportHoikuAllExcel() {
   var sheets = [];
 
   // 1枚目: 全期間の職員別サマリー
-  var sum = {name:'全期間サマリー', rows:[], merges:[], cols:[10,14,14,10,12,14]};
+  var sum = {name:'全期間サマリー', rows:[], merges:[], cols:[10,14,14,10,12,14,9,12,12]};
   var t0 = sum.rows.length + 1;
-  sum.rows.push([XC('保育園食 食事代 全期間サマリー', 3), XC('',3), XC('',3), XC('',3), XC('',3), XC('',3)]);
-  sum.merges.push('A'+t0+':F'+t0);
+  var sumTitle = [XC('保育園 食事代・保育料 全期間サマリー', 3)];
+  for (var c=1; c<9; c++) sumTitle.push(XC('',3));
+  sum.rows.push(sumTitle);
+  sum.merges.push('A'+t0+':I'+t0);
   sum.rows.push([XC('対象期間: ' + months[0] + ' 〜 ' + months[months.length-1], 0)]);
   sum.rows.push([]);
-  sum.rows.push([XC('職員ID',1), XC('氏名',1), XC('部署',1), XC('対象月数',1), XC('食数',1), XC('食事代',1)]);
+  sum.rows.push([XC('職員ID',1), XC('氏名',1), XC('部署',1), XC('対象月数',1), XC('食数',1), XC('食事代',1),
+                 XC('利用日数',1), XC('保育料',1), XC('合計',1)]);
   var agg = {};
   for (var i=0; i<months.length; i++) {
     var ymp = months[i].split('-');
     var rows = staffMonthCostRows(parseInt(ymp[0],10), parseInt(ymp[1],10));
     for (var j=0; j<rows.length; j++) {
       var e = rows[j];
-      if (!agg[e.staffId]) agg[e.staffId] = {name:e.staffName, dept:e.dept, total:0, amount:0, months:0};
-      agg[e.staffId].total  += e.total;
-      agg[e.staffId].amount += e.amount;
-      agg[e.staffId].months += 1;
+      if (!agg[e.staffId]) {
+        agg[e.staffId] = {name:e.staffName, dept:e.dept, total:0, amount:0, months:0,
+                          useDays:0, care:0, sum:0};
+      }
+      agg[e.staffId].total   += e.total;
+      agg[e.staffId].amount  += e.amount;
+      agg[e.staffId].months  += 1;
+      agg[e.staffId].useDays += e.useDays;
+      agg[e.staffId].care    += e.care;
+      agg[e.staffId].sum     += e.sum;
     }
   }
   var sids = Object.keys(agg).sort();
-  var gTotal = 0, gAmount = 0;
+  var gTotal = 0, gAmount = 0, gDays = 0, gCare = 0, gSum = 0;
   for (var i=0; i<sids.length; i++) {
     var a = agg[sids[i]];
     gTotal += a.total; gAmount += a.amount;
-    sum.rows.push([XC(sids[i],4), XC(a.name,4), XC(a.dept,4), XC(a.months,2), XC(a.total,2), XC(a.amount,3)]);
+    gDays += a.useDays; gCare += a.care; gSum += a.sum;
+    sum.rows.push([XC(sids[i],4), XC(a.name,4), XC(a.dept,4), XC(a.months,2), XC(a.total,2), XC(a.amount,3),
+                   XC(a.useDays,2), XC(a.care,3), XC(a.sum,3)]);
   }
   var totRow = sum.rows.length + 1;
-  sum.rows.push([XC('合計',1), XC('',1), XC('',1), XC('',1), XC(gTotal,3), XC(gAmount,3)]);
+  sum.rows.push([XC('合計',1), XC('',1), XC('',1), XC('',1), XC(gTotal,3), XC(gAmount,3),
+                 XC(gDays,3), XC(gCare,3), XC(gSum,3)]);
   sum.merges.push('A'+totRow+':D'+totRow);
   sheets.push(sum);
 
@@ -2964,7 +3000,7 @@ function exportHoikuAllExcel() {
     sheets.push(buildHoikuMonthSheet(y, m));
   }
 
-  downloadXlsxBook(sheets, '保育園食_食事代集計_全期間.xlsx');
+  downloadXlsxBook(sheets, '保育園_食事代保育料集計_全期間.xlsx');
   showToast(months.length + 'か月分をExcelに出力しました');
 }
 
@@ -2975,11 +3011,12 @@ function buildHoikuMonthSheet(y, m) {
   sheet.cols = [10, 14, 14, 14, 8];
   for (var k=0; k<NM; k++) sheet.cols.push(7);
   sheet.cols.push(7); sheet.cols.push(12);
+  sheet.cols.push(9); sheet.cols.push(12); sheet.cols.push(12);
 
-  var ncol = 5 + NM + 2;
+  var ncol = 5 + NM + 5;
   var lastCol = xlsxColLetter(ncol - 1);
   var tr = sheet.rows.length + 1;
-  var titleRow = [XC(y+'年'+m+'月 保育園食 食事代明細', 3)];
+  var titleRow = [XC(y+'年'+m+'月 保育園 食事代・保育料明細', 3)];
   for (var c=1; c<ncol; c++) titleRow.push(XC('',3));
   sheet.rows.push(titleRow);
   sheet.merges.push('A'+tr+':'+lastCol+tr);
@@ -2987,13 +3024,15 @@ function buildHoikuMonthSheet(y, m) {
   var hdr = [XC('職員ID',1), XC('氏名',1), XC('部署',1), XC('子供',1), XC('区分',1)];
   for (var k=0; k<NM; k++) hdr.push(XC(MEAL_NAMES[MEAL_KEYS[k]],1));
   hdr.push(XC('食数',1)); hdr.push(XC('食事代',1));
+  hdr.push(XC('利用日数',1)); hdr.push(XC('保育料',1)); hdr.push(XC('合計',1));
   sheet.rows.push(hdr);
 
   var rows = staffMonthCostRows(y, m);
-  var gTotal = 0, gAmount = 0;
+  var gTotal = 0, gAmount = 0, gDays = 0, gCare = 0, gSum = 0;
   for (var i=0; i<rows.length; i++) {
     var e = rows[i];
     gTotal += e.total; gAmount += e.amount;
+    gDays += e.useDays; gCare += e.care; gSum += e.sum;
     for (var j=0; j<e.kids.length; j++) {
       var kid = e.kids[j];
       var row = [XC(e.staffId,4), XC(e.staffName,4), XC(e.dept,4),
@@ -3001,6 +3040,9 @@ function buildHoikuMonthSheet(y, m) {
       for (var k=0; k<NM; k++) row.push(XC(kid.r.counts[MEAL_KEYS[k]],2));
       row.push(XC(kid.r.total,2));
       row.push(XC(kid.r.amount,3));
+      row.push(XC(kid.r.useDays,2));
+      row.push(XC(kid.r.care,3));
+      row.push(XC(kid.r.sum,3));
       sheet.rows.push(row);
     }
   }
@@ -3008,6 +3050,7 @@ function buildHoikuMonthSheet(y, m) {
   var foot = [XC('合計',1)];
   for (var c=1; c<5+NM; c++) foot.push(XC('',1));
   foot.push(XC(gTotal,3)); foot.push(XC(gAmount,3));
+  foot.push(XC(gDays,3)); foot.push(XC(gCare,3)); foot.push(XC(gSum,3));
   sheet.rows.push(foot);
   sheet.merges.push('A'+totRow+':'+xlsxColLetter(4+NM)+totRow);
 
@@ -3048,18 +3091,20 @@ function buildCostSection(y, m) {
   var rows = [];
   for (var i=0; i<allRows.length; i++) if (matchReportDept(allRows[i].staffId)) rows.push(allRows[i]);
   var deptSel = getReportDept();
-  var title = y+'年'+m+'月 職員別 食事代'
+  var title = y+'年'+m+'月 職員別 食事代・保育料'
             + (deptSel ? '　<span style="font-size:0.85rem;font-weight:normal">【'+esc(deptSel)+'】</span>' : '');
   var html = '<div class="rpt-section"><h3>'+title+'</h3>';
   var unset = true;
   for (var i=0; i<CHILD_CATEGORIES.length; i++) {
+    if (getCarePrice(CHILD_CATEGORIES[i].key) > 0) { unset = false; break; }
     for (var k=0; k<MEAL_KEYS.length; k++) {
       if (getMealPrice(CHILD_CATEGORIES[i].key, MEAL_KEYS[k]) > 0) { unset = false; break; }
     }
+    if (!unset) break;
   }
   if (unset) {
     html += '<p class="notice notice-warning">食事料金マスタが未設定のため金額が0円になります。'
-          + '職員給食システムの管理者モード →「保育園マスタ」タブで単価を設定してください。</p>';
+          + '「料金・勤務区分」タブで1食単価と保育料（1日）を設定してください。</p>';
   }
   if (rows.length === 0) {
     html += '<p class="help-text">'
@@ -3071,11 +3116,13 @@ function buildCostSection(y, m) {
   html += '<div style="overflow-x:auto"><table class="rpt-table"><thead><tr>';
   html += '<th>職員ID</th><th>氏名</th><th>部署</th><th>子供</th><th>区分</th>';
   for (var k=0; k<MEAL_KEYS.length; k++) html += '<th>'+MEAL_NAMES[MEAL_KEYS[k]]+'</th>';
-  html += '<th>食数</th><th>食事代</th></tr></thead><tbody>';
-  var grandAmount = 0, grandTotal = 0;
+  html += '<th>食数</th><th>食事代</th><th>利用日数</th><th>保育料</th><th>合計</th>'
+       +  '</tr></thead><tbody>';
+  var grandAmount = 0, grandTotal = 0, grandDays = 0, grandCare = 0, grandSum = 0;
   for (var i=0; i<rows.length; i++) {
     var e = rows[i];
     grandAmount += e.amount; grandTotal += e.total;
+    grandDays += e.useDays; grandCare += e.care; grandSum += e.sum;
     for (var j=0; j<e.kids.length; j++) {
       var kid = e.kids[j];
       html += '<tr>';
@@ -3088,17 +3135,24 @@ function buildCostSection(y, m) {
       html += '<td>'+categoryLabel(kid.r.category)+'</td>';
       for (var k=0; k<MEAL_KEYS.length; k++) html += '<td>'+kid.r.counts[MEAL_KEYS[k]]+'</td>';
       html += '<td>'+kid.r.total+'</td><td style="text-align:right">'+yen(kid.r.amount)+'</td>';
+      html += '<td>'+kid.r.useDays+'</td><td style="text-align:right">'+yen(kid.r.care)+'</td>'
+           +  '<td style="text-align:right;font-weight:600">'+yen(kid.r.sum)+'</td>';
       html += '</tr>';
       if (e.kids.length > 1 && j === e.kids.length - 1) {
         html += '<tr><td colspan="'+(2+MEAL_KEYS.length)+'" style="text-align:right;font-weight:bold">'
              +  esc(e.staffName)+' 合計</td>'
              +  '<td style="font-weight:bold">'+e.total+'</td>'
-             +  '<td style="text-align:right;font-weight:bold">'+yen(e.amount)+'</td></tr>';
+             +  '<td style="text-align:right;font-weight:bold">'+yen(e.amount)+'</td>'
+             +  '<td style="font-weight:bold">'+e.useDays+'</td>'
+             +  '<td style="text-align:right;font-weight:bold">'+yen(e.care)+'</td>'
+             +  '<td style="text-align:right;font-weight:bold">'+yen(e.sum)+'</td></tr>';
       }
     }
   }
   html += '</tbody><tfoot><tr><td colspan="'+(5+MEAL_KEYS.length)+'" style="text-align:right">総合計</td>'
-       +  '<td>'+grandTotal+'</td><td style="text-align:right">'+yen(grandAmount)+'</td></tr></tfoot>';
+       +  '<td>'+grandTotal+'</td><td style="text-align:right">'+yen(grandAmount)+'</td>'
+       +  '<td>'+grandDays+'</td><td style="text-align:right">'+yen(grandCare)+'</td>'
+       +  '<td style="text-align:right">'+yen(grandSum)+'</td></tr></tfoot>';
   html += '</table></div></div>';
   return html;
 }
